@@ -75,8 +75,12 @@ class Truth(NamedTuple):
         found = list(cases)
         return Truth(all(c.always for c in found), any(c.ever for c in found))
 
+    def and_also(self, other: Truth) -> Truth:
+        """Both at once, if the two depend on versions of different events."""
+        return Truth(self.always and other.always, self.ever and other.ever)
 
-NEVER = Truth(False, False)
+
+ALWAYS, NEVER = Truth(True, True), Truth(False, False)
 
 _LOOKALIKE_CHARS = str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "-": None, "_": None})
 
@@ -95,33 +99,60 @@ def is_lookalike(host: str, settings: CaseSettings) -> bool:
 
 
 class Identities:
-    """Map usernames and mail aliases to accounts, using only links stated in the given events."""
+    """Map usernames and mail aliases to accounts, using only links stated in the given events.
+
+    A name with links from different events to different accounts is ambiguous. Versions of one
+    event are not both true, so they are tried one by one instead.
+
+    Every question is about a name in a version `v` of an event. While asking, `v` is taken to be
+    true, so other versions of that event do not count as links.
+    """
 
     def __init__(self, events: Sequence[Event]) -> None:
-        links: dict[str, dict[str, tuple[int, str]]] = {}
-        for event in events:
-            for v in event.versions:
-                pair = _stated_link(v)
-                if pair is None:
-                    continue
-                alias, account = pair
-                row = (v.first.available_at, v.first.delivery_id)
-                accounts = links.setdefault(alias, {})
-                accounts[account] = min(row, accounts.get(account, row))
-        self._links = links
+        self._links: dict[str, list[Event]] = {}
+        for event in sorted(events, key=lambda e: (e.first_available, e.delivery_ids)):
+            for name in {link[0] for v in event.versions if (link := _stated_link(v))}:
+                self._links.setdefault(name, []).append(event)
 
-    def resolve(self, name: str) -> str | None:
-        """The one account behind a name, the name itself if unlinked, None if ambiguous."""
-        accounts = self._links.get(name, {})
-        if len(accounts) > 1:
-            return None
-        return next(iter(accounts), name)
+    def _answers(self, name: str, v: Version) -> list[tuple[str | None, ...]]:
+        """The accounts each linking event allows. None: that version does not link the name."""
+        links = [e.versions for e in self._links.get(name, ())]
+        possible = [(v,) if any(x is v for x in versions) else versions for versions in links]
+        return [tuple(_account(name, x) for x in versions) for versions in possible]
 
-    def label(self, name: str) -> str:
-        return self.resolve(name) or f"{name} (ambiguous)"
+    def is_account(self, name: str, account: str, v: Version) -> Truth:
+        """Whether the name belongs to that account and no other. Unlinked, it is its own."""
+        links = self._answers(name, v)
+        allowed = (account, None)
+        own = name == account
+        return Truth(
+            always=all(a in allowed for link in links for a in link)
+            and (own or any(None not in link for link in links)),
+            ever=all(any(a in allowed for a in link) for link in links)
+            and (own or any(account in link for link in links)),
+        )
 
-    def rows(self, name: str) -> set[str]:
-        return {delivery_id for _, delivery_id in self._links.get(name, {}).values()}
+    def label(self, name: str, v: Version) -> tuple[str, bool]:
+        """Who to show for a name, and whether that holds whichever versions are true."""
+        accounts = [a for link in self._answers(name, v) for a in link if a is not None]
+        for account in dict.fromkeys(accounts):
+            truth = self.is_account(name, account, v)
+            if truth.ever:
+                return account, truth.always
+        return (f"{name} (ambiguous)" if accounts else name), True
+
+    def rows(self, name: str, event: Event) -> set[str]:
+        """The first event for each different answer. More of the same would change nothing."""
+        first: dict[tuple[str | None, ...], Event] = {}
+        for e in self._links.get(name, ()):
+            if e is not event:
+                first.setdefault(tuple(_account(name, v) for v in e.versions), e)
+        return _rows(*first.values())
+
+
+def _account(name: str, v: Version) -> str | None:
+    link = _stated_link(v)
+    return link[1] if link and link[0] == name else None
 
 
 def _stated_link(v: Version) -> tuple[str, str] | None:
@@ -248,7 +279,7 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
     def lookalike(v: Version, kind: str, field: str) -> bool:
         return v.kind == kind and is_lookalike(v.data[field], settings)
 
-    submissions: list[Event] = []
+    submissions: list[tuple[Event, set[str]]] = []
     for e in events:
         for rule, kind, field, who, verb in (
             ("lookalike_mail", "delivered", "url_host", "recipient", "was sent a link to"),
@@ -257,12 +288,14 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
             hits = [v for v in e.versions if lookalike(v, kind, field)]
             if not hits:
                 continue
+            support = _rows(e).union(*(people.rows(v.data[who], e) for v in hits))
             if kind == "web_form_submit":
-                submissions.append(e)
-            name, whole = hits[0].data[who], len(hits) == len(e.versions)
-            add(rule, [e], Truth(whole, True), people.label(name),
-                f"{people.label(name)} {verb} the lookalike host {hits[0].data[field]}",
-                _rows(e) | people.rows(name))  # fmt: skip
+                submissions.append((e, support))
+            named = [people.label(v.data[who], v) for v in hits]
+            person = named[0][0]
+            always = len(hits) == len(e.versions) and set(named) == {(person, True)}
+            add(rule, [e], Truth(always, True), person,
+                f"{person} {verb} the lookalike host {hits[0].data[field]}", support)  # fmt: skip
 
     unfamiliar: list[tuple[Event, dict[int, Truth]]] = []
     for t in signins.candidates:
@@ -277,11 +310,12 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
             "a country absent from their earlier sign-ins", signins.rows(t))  # fmt: skip
 
     for t, per_version in unfamiliar:
-        for s in submissions:
+        for s, support in submissions:
             truth, hit = _pair(s, t, per_version, lambda sv, tv: (
-                lookalike(sv, "web_form_submit", "host")
-                and people.resolve(sv.data["username"]) == tv.data["account"]
+                people.is_account(sv.data["username"], tv.data["account"], sv)
+                if lookalike(sv, "web_form_submit", "host")
                 and 0 <= tv.event_time - sv.event_time <= WINDOW_MS
+                else NEVER
             ))  # fmt: skip
             if hit:
                 sv, tv = hit
@@ -289,16 +323,16 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
                 add("takeover_likely", [s, t], truth, tv.data["account"],
                     f"{tv.data['account']} submitted a form to a lookalike host, then signed in "
                     f"from an unfamiliar country {minutes} min later",
-                    _rows(s) | signins.rows(t) | people.rows(sv.data["username"]))  # fmt: skip
+                    support | signins.rows(t))  # fmt: skip
         for f in events:
             if not any(v.kind == "inbox_rule_created" for v in f.versions):
                 continue
-            truth, hit = _pair(f, t, per_version, lambda fv, tv: (
+            truth, hit = _pair(f, t, per_version, lambda fv, tv: ALWAYS if (
                 fv.kind == "inbox_rule_created"
                 and _is_external(fv.data["forward_to"], settings)
                 and fv.data["mailbox"] == tv.data["account"]
                 and 0 <= fv.event_time - tv.event_time <= WINDOW_MS
-            ))  # fmt: skip
+            ) else NEVER)  # fmt: skip
             if hit:
                 fv, tv = hit
                 add("external_forwarding", [t, f], truth, tv.data["account"],
@@ -313,15 +347,16 @@ def _is_external(address: str, settings: CaseSettings) -> bool:
 
 
 def _pair(
-    a: Event, t: Event, per_version: dict[int, Truth], holds: Callable[[Version, Version], bool]
+    a: Event, t: Event, per_version: dict[int, Truth], holds: Callable[[Version, Version], Truth]
 ) -> tuple[Truth, tuple[Version, Version] | None]:
     """Combine a condition on two events with how certain the unfamiliar sign-in is."""
     hit = None
     cases = []
     for av in a.versions:
         for i, tv in enumerate(t.versions):
-            ok = per_version[i].ever and holds(av, tv)
-            cases.append(per_version[i] if ok else NEVER)
-            if ok and hit is None:
+            unfamiliar = per_version[i]
+            truth = unfamiliar.and_also(holds(av, tv)) if unfamiliar.ever else NEVER
+            cases.append(truth)
+            if truth.ever and hit is None:
                 hit = (av, tv)
     return Truth.over(cases), hit

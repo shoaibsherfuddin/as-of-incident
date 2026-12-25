@@ -196,3 +196,117 @@ def test_contested_status_matches_brute_force_over_every_combination_of_versions
             assert got.get(f"signin/si-{i}") == expected, events
             outcomes.add(expected)
     assert outcomes == {None, "supported", "contested"}
+
+
+# --- contradictions about who somebody is ----------------------------------------------------
+
+
+def _one_logon_two_accounts(second_upn_arrives):
+    return case(
+        logon("ep-1", "08:31", "08:31"),
+        logon("ep-1", "08:31", second_upn_arrives, upn="mara.admin@northpier.example"),
+        signin("si-0", "08:35", "08:36"),
+        signin("si-1", "09:11", "09:12", country="NL"),
+        submit("ep-2", "09:08", "09:09"),
+    )
+
+
+def test_a_logon_redelivered_with_another_account_contests_what_depends_on_it():
+    c = _one_logon_two_accounts("09:25")
+    assert one(c.snapshot(at("09:14")), "takeover_likely").status == "supported"
+    snap = c.snapshot(at("09:25"))
+    for rule in ("takeover_likely", "credentials_submitted"):
+        got = one(snap, rule)
+        assert (got.person, got.status) == ("mara@northpier.example", "contested")
+        assert set(next(e for e in snap.events if e.key == "endpoint/ep-1").delivery_ids) < set(
+            got.support
+        )
+    assert one(snap, "unfamiliar_signin").status == "supported"
+    assert c.diff(at("09:24"), at("09:25")).withdrawn == []
+
+
+def _who(name, world):
+    """The plain definition of an identity in one world, where every event has one version."""
+    accounts = set()
+    for version in world:
+        if version["kind"] == "logon" and version["data"]["username"] == name:
+            accounts.add(version["data"]["upn"])
+        if version["kind"] == "delivered" and version["data"]["recipient"] == name:
+            accounts.add(version["data"].get("mailbox"))
+    accounts.discard(None)
+    if len(accounts) > 1:
+        return f"{name} (ambiguous)"
+    return next(iter(accounts), name)
+
+
+def _oracle_identity(events):
+    """Every claim, with its status and who it can be about, from every combination of versions."""
+    seen = {}
+    worlds = list(itertools.product(*events.values()))
+    for number, world in enumerate(worlds):
+        for key, v in zip(events, world, strict=True):
+            data = v["data"]
+            if LOOKALIKE not in (data.get("host"), data.get("url_host")):
+                continue
+            submitted = v["kind"] == "web_form_submit"
+            who = _who(data["username" if submitted else "recipient"], world)
+            rule = "credentials_submitted" if submitted else "lookalike_mail"
+            seen.setdefault((rule, (key,)), {})[number] = who
+            abroad = {
+                other: t["event_time"]
+                for other, t in zip(events, world, strict=True)
+                if submitted and t["data"].get("country") == "NL" and t["data"]["account"] == who
+            }
+            for other, when in abroad.items():
+                # Only a first sign-in from there is unfamiliar. All times are within one hour.
+                if v["event_time"] <= when == min(abroad.values()):
+                    seen.setdefault(("takeover_likely", (key, other)), {})[number] = who
+    return {
+        claim: ("supported" if len(people) == len(worlds) and len(set(people.values())) == 1
+                else "contested", set(people.values()))
+        for claim, people in seen.items()
+    }  # fmt: skip
+
+
+def test_identity_conflicts_match_brute_force_over_every_combination_of_versions():
+    rng = random.Random(4001)
+    names, accounts = ["ann", "bob"], ["ann", "mara@northpier.example", "theo@northpier.example"]
+    outcomes = set()
+    for _ in range(1500):
+
+        def clock():
+            return f"09:{rng.randint(0, 9):02d}"
+
+        def linking(event_id):
+            return logon(event_id, clock(), "09:20", rng.choice(names), rng.choice(accounts))
+
+        def submitting(event_id):
+            host = rng.choice([LOOKALIKE, LOOKALIKE, "weather.example"])
+            return submit(event_id, clock(), "09:20", rng.choice(names), host)
+
+        def mailing(event_id):
+            box = {"mailbox": rng.choice(accounts)} if rng.random() < 0.6 else {}
+            host = rng.choice([LOOKALIKE, LOOKALIKE, "weather.example"])
+            return mail(event_id, clock(), "09:20", host, rng.choice(names), **box)
+
+        def abroad(event_id):
+            return signin(event_id, clock(), "09:20", "NL", rng.choice(accounts[1:]))
+
+        records = [signin(f"si-{a}", "08:35", "08:36", account=a) for a in accounts[1:]]
+        for i in range(rng.randint(1, 5)):
+            makers = rng.choice(
+                [[linking], [linking], [submitting], [linking, submitting], [mailing], [abroad]]
+            )
+            for _ in range(rng.choice([1, 1, 2, 3])):
+                records.append(rng.choice(makers)(f"x-{i}"))
+        events = {}
+        for r in records:
+            events.setdefault(f"{r['source']}/{r['event_id']}", []).append(r)
+        snap = case(*records).snapshot(at("09:20"))
+        got = {(c.rule, c.events): c for c in snap.conclusions if c.rule != "unfamiliar_signin"}
+        expected = _oracle_identity(events)
+        assert got.keys() == expected.keys(), records
+        for claim, (status, people) in expected.items():
+            assert got[claim].status == status and got[claim].person in people, records
+            outcomes.add((claim[0], status))
+    assert len(outcomes) == 6

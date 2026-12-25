@@ -8,6 +8,7 @@ from helpers import at, rules
 
 from as_of_incident.cases import bundled_case
 from as_of_incident.generate import demo_rows, to_jsonl
+from as_of_incident.replay import Case
 
 MARA, THEO, JONAH = (f"{n}@northpier.example" for n in ("mara.vale", "theo.lind", "jonah.reyes"))
 
@@ -89,3 +90,15 @@ def test_all_hosts_and_addresses_use_reserved_example_names():
         for value in row["data"].values():
             if "@" in value or "." in value.split(" ")[0]:
                 assert value.endswith(".example") or value.startswith("<img"), value
+
+
+def test_a_second_account_for_the_same_logon_contests_the_takeover(demo):
+    rows = demo_rows()
+    first = next(r for r in rows if r["event_id"] == "ep-4001")
+    again = first | {"delivery_id": "again", "available_at": "2026-03-10T14:25:00+00:00"}
+    again["data"] = first["data"] | {"upn": "m.vale.admin@northpier.example"}
+    snap = Case.from_lines(to_jsonl([*rows, again]).splitlines(), demo.settings).snapshot(
+        at("09:30")
+    )
+    assert ("takeover_likely", MARA, "contested") in summary(snap.conclusions)
+    assert ("credentials_submitted", MARA, "contested") in summary(snap.conclusions)
