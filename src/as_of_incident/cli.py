@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .handoff import to_json, to_markdown
 from .records import Event
 from .replay import Case, Diff
 from .rules import Conclusion
+from .server import make_server
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -40,6 +42,9 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument("time")
     handoff.add_argument("--format", choices=("md", "json"), default="md")
     handoff.add_argument("-o", "--output", type=Path)
+    serve = command("serve", "Open the interactive timeline on localhost")
+    serve.add_argument("--port", type=int, default=8914)
+    serve.add_argument("--no-browser", action="store_true")
     generate = command("generate", "Write the fictional case to a folder", case=False)
     generate.add_argument("folder", type=Path)
     generate.add_argument("--seed", type=int, default=914)
@@ -99,7 +104,22 @@ def _run(args: argparse.Namespace) -> int:
             print(f"wrote {args.output}")
         else:
             print(text, end="")
+    elif args.command == "serve":
+        _serve(case, args.port, not args.no_browser)
     return 0
+
+
+def _serve(case: Case, port: int, open_browser: bool) -> None:
+    with make_server(case, port) as server:
+        start = clock(case.instant(case.settings.window_start), case.settings.timezone)
+        url = f"http://127.0.0.1:{server.server_address[1]}/#{start}"
+        print(f"{case.settings.title}: {url}\nPress Ctrl+C to stop.", flush=True)
+        if open_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print()
 
 
 def _line(c: Conclusion, case: Case) -> str:

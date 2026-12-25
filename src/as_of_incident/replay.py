@@ -193,6 +193,23 @@ class Case:
         diffs = (self.diff(p - 1, p) for p in points)
         return [d for d in diffs if d.conclusions_moved]
 
+    def neighbour_change(self, at: str | int, direction: str) -> Diff | None:
+        """The closest conclusion change strictly before or after `at`, within the case window."""
+        when = self.instant(at)
+        first, last = (
+            self.instant(self.settings.window_start),
+            self.instant(self.settings.window_end),
+        )
+        points = [p for p in self.log.change_points if first < p <= last]
+        if direction == "next":
+            candidates = [p for p in points if p > when]
+        elif direction == "previous":
+            candidates = [p for p in reversed(points) if p < when]
+        else:
+            raise ValueError("direction must be next or previous")
+        diffs = (self.diff(p - 1, p) for p in candidates)
+        return next((d for d in diffs if d.conclusions_moved), None)
+
     def _evaluate(self, when: int) -> tuple[list[Event], list[Conclusion]]:
         """Conclusions only move when a row arrives, so results are cached per arrival."""
         points = self.log.change_points

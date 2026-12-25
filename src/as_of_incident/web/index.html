@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>as-of-incident</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <p id="title">Loading case…</p>
+  <h1><span id="question">What was known at</span> <time id="clock">--:--:--</time></h1>
+  <p id="zone"></p>
+</header>
+
+<div id="problem" role="alert" hidden>
+  <span id="problem-text"></span>
+  <button type="button" id="retry">Try again</button>
+</div>
+
+<main aria-busy="true">
+  <section id="controls" aria-label="Time controls">
+    <input type="range" id="scrubber" aria-label="Time" step="60" min="0" max="60" value="0">
+    <div class="buttons">
+      <button type="button" id="previous">Previous change</button>
+      <button type="button" id="next">Next change</button>
+      <label><input type="checkbox" id="compare"> Compare with hindsight</label>
+      <a id="export" href="#" download>Export handoff</a>
+    </div>
+  </section>
+
+  <figure>
+    <div id="timeline"></div>
+    <figcaption id="legend">
+      <span><svg viewBox="0 0 34 12" aria-hidden="true"><path class="lag" d="M9 6H25"/><circle class="ring" cx="6" cy="6" r="3.5"/><circle class="dot" cx="28" cy="6" r="4.5"/></svg>
+        happened, then arrived</span>
+      <span class="hindsight-only" hidden><svg viewBox="0 0 34 12" aria-hidden="true"><path class="lag pending" d="M9 6H25"/><circle class="ring pending" cx="6" cy="6" r="3.5"/><circle class="dot pending" cx="28" cy="6" r="4.5"/></svg>
+        had happened, but nobody had it yet</span>
+      <span id="earlier"></span>
+    </figcaption>
+  </figure>
+
+  <p id="change-heading"></p>
+  <ul id="change"></ul>
+
+  <div class="columns">
+    <section aria-labelledby="conclusions-heading">
+      <h2 id="conclusions-heading">Conclusions</h2>
+      <p class="hint">Select one to see the rows it rests on.</p>
+      <div id="conclusions"></div>
+    </section>
+    <section aria-labelledby="records-heading">
+      <h2 id="records-heading">Records</h2>
+      <div id="records"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
