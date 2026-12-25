@@ -213,9 +213,9 @@ class Event:
 
 
 def collapse(deliveries: Iterable[Delivery]) -> list[Event]:
-    """Group deliveries, already in arrival order, into events ordered by event time."""
+    """Group deliveries into events ordered by event time. The first to arrive comes first."""
     grouped: dict[tuple[str, str], dict[str, list[Delivery]]] = {}
-    for d in deliveries:
+    for d in sorted(deliveries, key=lambda d: (d.available_at, d.delivery_id)):
         grouped.setdefault((d.source, d.event_id), {}).setdefault(d.content, []).append(d)
     events = [
         Event(source, event_id, tuple(_version(same) for same in versions.values()))

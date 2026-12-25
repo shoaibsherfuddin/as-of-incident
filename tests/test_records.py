@@ -1,7 +1,9 @@
+import json
+
 import pytest
 from helpers import at, case, logon, signin, submit
 
-from as_of_incident.records import parse_instant
+from as_of_incident.records import collapse, parse_instant, parse_line
 
 
 def test_same_instant_in_three_zones_parses_equal():
@@ -36,6 +38,14 @@ def test_a_later_duplicate_does_not_advertise_itself_early():
     c = case(signin("si-1", "09:11", "09:12"), signin("si-1", "09:11", "09:30", delivery="second"))
     (event,) = c.snapshot(at("09:14")).events
     assert "second" not in event.delivery_ids
+
+
+def test_collapse_puts_the_first_arrival_first_whatever_order_it_is_given():
+    late, early = (
+        parse_line(json.dumps(signin("si-1", "09:00", when)), 0) for when in ("09:09", "09:01")
+    )
+    (event,) = collapse([late, early])
+    assert event.delivery_ids == (early.delivery_id, late.delivery_id)
 
 
 def test_same_event_id_from_two_sources_is_two_events():
