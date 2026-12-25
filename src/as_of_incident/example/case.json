@@ -1,0 +1,13 @@
+{
+  "title": "Northpier payroll lure",
+  "timezone": "America/Chicago",
+  "window_start": "2026-03-10T08:30:00-05:00",
+  "window_end": "2026-03-10T09:45:00-05:00",
+  "org_label": "northpier",
+  "trusted_hosts": [
+    "payroll-portal.example"
+  ],
+  "internal_domains": [
+    "northpier.example"
+  ]
+}

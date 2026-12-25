@@ -1,0 +1,287 @@
+"""Draw conclusions from a set of events.
+
+Nothing here knows about "now". Every function takes the events it may use and nothing else, so a
+rule cannot reach a record that the caller has not already decided is visible.
+
+When deliveries disagree about an event, a conclusion is *supported* if it holds whichever version
+is true, and *contested* if it holds for some choice of versions but not for all of them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+from .records import Event, Version, iso, parse_instant
+from .settings import CaseSettings
+
+WINDOW_MS = 60 * 60 * 1000
+
+# Most serious first. This is the order conclusions are listed in.
+RULES = (
+    "takeover_likely",
+    "external_forwarding",
+    "credentials_submitted",
+    "unfamiliar_signin",
+    "lookalike_mail",
+)
+
+
+@dataclass(frozen=True)
+class Conclusion:
+    rule: str
+    events: tuple[str, ...]
+    person: str
+    statement: str
+    status: str
+    support: tuple[str, ...]
+    known_since: int | None = None
+
+    @property
+    def key(self) -> tuple[str, tuple[str, ...]]:
+        return (self.rule, self.events)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "id": "|".join((self.rule, *self.events)),
+            "rule": self.rule,
+            "events": list(self.events),
+            "person": self.person,
+            "statement": self.statement,
+            "status": self.status,
+            "support": list(self.support),
+            "known_since": None if self.known_since is None else iso(self.known_since),
+        }
+
+
+class Truth(NamedTuple):
+    """Whether something holds for every / for at least one choice of event versions."""
+
+    always: bool
+    ever: bool
+
+    @staticmethod
+    def over(cases: Iterable[Truth]) -> Truth:
+        found = list(cases)
+        return Truth(all(c.always for c in found), any(c.ever for c in found))
+
+
+NEVER = Truth(False, False)
+
+_LOOKALIKE_CHARS = str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "-": None, "_": None})
+
+
+def _skeleton(text: str) -> str:
+    return text.lower().translate(_LOOKALIKE_CHARS).replace("rn", "m")
+
+
+def is_lookalike(host: str, settings: CaseSettings) -> bool:
+    host = host.lower().rstrip(".")
+    if host in settings.trusted_hosts:
+        return False
+    if any(host == d or host.endswith("." + d) for d in settings.internal_domains):
+        return False
+    return _skeleton(settings.org_label) in _skeleton(host)
+
+
+class Identities:
+    """Map usernames and mail aliases to accounts, using only links stated in the given events."""
+
+    def __init__(self, events: Sequence[Event]) -> None:
+        links: dict[str, dict[str, tuple[int, str]]] = {}
+        for event in events:
+            for v in event.versions:
+                pair = _stated_link(v)
+                if pair is None:
+                    continue
+                alias, account = pair
+                row = (v.first.available_at, v.first.delivery_id)
+                accounts = links.setdefault(alias, {})
+                accounts[account] = min(row, accounts.get(account, row))
+        self._links = links
+
+    def resolve(self, name: str) -> str | None:
+        """The one account behind a name, the name itself if unlinked, None if ambiguous."""
+        accounts = self._links.get(name, {})
+        if len(accounts) > 1:
+            return None
+        return next(iter(accounts), name)
+
+    def label(self, name: str) -> str:
+        return self.resolve(name) or f"{name} (ambiguous)"
+
+    def rows(self, name: str) -> set[str]:
+        return {delivery_id for _, delivery_id in self._links.get(name, {}).values()}
+
+
+def _stated_link(v: Version) -> tuple[str, str] | None:
+    if v.kind == "logon":
+        return v.data["username"], v.data["upn"]
+    if v.kind == "delivered" and isinstance(v.data.get("mailbox"), str):
+        return v.data["recipient"], v.data["mailbox"]
+    return None
+
+
+def _rows(*events: Event) -> set[str]:
+    """The first delivery of every version: enough to rebuild each event with its conflicts."""
+    return {v.first.delivery_id for e in events for v in e.versions}
+
+
+def _is_success(v: Version) -> bool:
+    return v.kind == "signin" and v.data["result"] == "success"
+
+
+class _SignIns:
+    """Judge whether a sign-in came from a country absent from that account's earlier sign-ins."""
+
+    def __init__(self, events: Sequence[Event], window_start: int) -> None:
+        self._window_start = window_start
+        self._by_account: dict[str, dict[str, Event]] = {}
+        self.candidates: list[Event] = []
+        for event in events:
+            good = [v for v in event.versions if _is_success(v)]
+            if any(v.event_time >= window_start for v in good):
+                self.candidates.append(event)
+            for v in good:
+                self._by_account.setdefault(v.data["account"], {})[event.key] = event
+
+    def _history(self, target: Event, v: Version) -> list[Event]:
+        return [
+            e
+            for e in self._by_account.get(v.data["account"], {}).values()
+            if e.key != target.key and any(self._earlier(h, v) for h in e.versions)
+        ]
+
+    @staticmethod
+    def _earlier(h: Version, v: Version) -> bool:
+        same = _is_success(h) and h.data["account"] == v.data["account"]
+        return same and h.event_time < v.event_time
+
+    def unfamiliar(self, target: Event, v: Version) -> Truth:
+        """No history means no claim: at least one earlier sign-in is required.
+
+        Sign-ins from before the case window are history only. Without that limit, the first use
+        of any country would be reported however long ago it was.
+
+        Versions of different events vary independently, so the answer over every combination can
+        be read off one event at a time instead of enumerating the combinations.
+        """
+        if not _is_success(v) or v.event_time < self._window_start:
+            return NEVER
+        some_history = certain_history = excluded = possibly_excluded = False
+        for e in self._history(target, v):
+            earlier = [self._earlier(h, v) for h in e.versions]
+            same = [
+                was and h.data["country"] == v.data["country"]
+                for was, h in zip(earlier, e.versions, strict=True)
+            ]
+            other = [was and not s for was, s in zip(earlier, same, strict=True)]
+            certain_history |= all(other)
+            some_history |= any(other)
+            possibly_excluded |= any(same)
+            excluded |= all(same)
+        return Truth(
+            always=certain_history and not possibly_excluded, ever=some_history and not excluded
+        )
+
+    def rows(self, target: Event) -> set[str]:
+        used = [target]
+        for v in target.versions:
+            if _is_success(v):
+                used += self._history(target, v)
+        return _rows(*used)
+
+
+def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion]:
+    people = Identities(events)
+    signins = _SignIns(events, parse_instant(settings.window_start))
+    found: list[Conclusion] = []
+
+    def add(rule: str, used: Sequence[Event], truth: Truth, person: str, text: str,
+            support: set[str]) -> None:  # fmt: skip
+        if truth.ever:
+            status = "supported" if truth.always else "contested"
+            keys = tuple(e.key for e in used)
+            found.append(Conclusion(rule, keys, person, text, status, tuple(sorted(support))))
+
+    def lookalike(v: Version, kind: str, field: str) -> bool:
+        return v.kind == kind and is_lookalike(v.data[field], settings)
+
+    submissions: list[Event] = []
+    for e in events:
+        for rule, kind, field, who, verb in (
+            ("lookalike_mail", "delivered", "url_host", "recipient", "was sent a link to"),
+            ("credentials_submitted", "web_form_submit", "host", "username", "submitted a form to"),
+        ):
+            hits = [v for v in e.versions if lookalike(v, kind, field)]
+            if not hits:
+                continue
+            if kind == "web_form_submit":
+                submissions.append(e)
+            name, whole = hits[0].data[who], len(hits) == len(e.versions)
+            add(rule, [e], Truth(whole, True), people.label(name),
+                f"{people.label(name)} {verb} the lookalike host {hits[0].data[field]}",
+                _rows(e) | people.rows(name))  # fmt: skip
+
+    unfamiliar: list[tuple[Event, dict[int, Truth]]] = []
+    for t in signins.candidates:
+        per_version = {i: signins.unfamiliar(t, v) for i, v in enumerate(t.versions)}
+        truth = Truth.over(per_version.values())
+        if not truth.ever:
+            continue
+        unfamiliar.append((t, per_version))
+        v = next(t.versions[i] for i, x in per_version.items() if x.ever)
+        add("unfamiliar_signin", [t], truth, v.data["account"],
+            f"{v.data['account']} signed in from {v.data['country']}, "
+            "a country absent from their earlier sign-ins", signins.rows(t))  # fmt: skip
+
+    for t, per_version in unfamiliar:
+        for s in submissions:
+            truth, hit = _pair(s, t, per_version, lambda sv, tv: (
+                lookalike(sv, "web_form_submit", "host")
+                and people.resolve(sv.data["username"]) == tv.data["account"]
+                and 0 <= tv.event_time - sv.event_time <= WINDOW_MS
+            ))  # fmt: skip
+            if hit:
+                sv, tv = hit
+                minutes = (tv.event_time - sv.event_time) // 60_000
+                add("takeover_likely", [s, t], truth, tv.data["account"],
+                    f"{tv.data['account']} submitted a form to a lookalike host, then signed in "
+                    f"from an unfamiliar country {minutes} min later",
+                    _rows(s) | signins.rows(t) | people.rows(sv.data["username"]))  # fmt: skip
+        for f in events:
+            if not any(v.kind == "inbox_rule_created" for v in f.versions):
+                continue
+            truth, hit = _pair(f, t, per_version, lambda fv, tv: (
+                fv.kind == "inbox_rule_created"
+                and _is_external(fv.data["forward_to"], settings)
+                and fv.data["mailbox"] == tv.data["account"]
+                and 0 <= fv.event_time - tv.event_time <= WINDOW_MS
+            ))  # fmt: skip
+            if hit:
+                fv, tv = hit
+                add("external_forwarding", [t, f], truth, tv.data["account"],
+                    f"{tv.data['account']} had mail forwarding to {fv.data['forward_to']} set up "
+                    "after an unfamiliar sign-in", _rows(f) | signins.rows(t))  # fmt: skip
+
+    return sorted(found, key=lambda c: (RULES.index(c.rule), c.events))
+
+
+def _is_external(address: str, settings: CaseSettings) -> bool:
+    return address.rpartition("@")[2].lower() not in settings.internal_domains
+
+
+def _pair(
+    a: Event, t: Event, per_version: dict[int, Truth], holds: Callable[[Version, Version], bool]
+) -> tuple[Truth, tuple[Version, Version] | None]:
+    """Combine a condition on two events with how certain the unfamiliar sign-in is."""
+    hit = None
+    cases = []
+    for av in a.versions:
+        for i, tv in enumerate(t.versions):
+            ok = per_version[i].ever and holds(av, tv)
+            cases.append(per_version[i] if ok else NEVER)
+            if ok and hit is None:
+                hit = (av, tv)
+    return Truth.over(cases), hit
