@@ -4,7 +4,7 @@ import contextlib
 import re
 
 import pytest
-from helpers import case
+from helpers import case, logon, signin, submit
 
 sync_api = pytest.importorskip("playwright.sync_api")
 expect = sync_api.expect
@@ -77,6 +77,24 @@ def test_hindsight_groups_what_was_missing_and_what_did_not_last(page):
     page.get_by_label("Compare with hindsight").uncheck()
     expect(page.locator("#not-yet")).to_have_count(0)
     assert "ep-4017" not in page.content()
+
+
+def test_a_conclusion_from_a_fast_clock_is_not_called_withdrawn(browser, served):
+    page = browser.new_page()
+    page.goto(served(case(
+        logon("ep-1", "08:31", "08:31"),
+        signin("si-0", "08:32", "08:33", account="theo@northpier.example"),
+        signin("si-1", "08:35", "08:36", country="PT", account="theo@northpier.example"),
+        signin("si-2", "08:30", "09:30", country="PT", account="theo@northpier.example"),
+        submit("ep-2", "09:40", "09:10"),
+    )) + "/#09:20:00")  # fmt: skip
+    page.get_by_label("Compare with hindsight").check()
+    expect(page.locator("#not-lasting li")).to_have_count(1)
+    expect(page.locator("#not-lasting")).to_contain_text("theo@northpier.example")
+    expect(page.locator("#known li")).to_have_count(1)
+    expect(page.locator("#known")).to_contain_text("mara@northpier.example submitted a form")
+    expect(page.locator("#known")).to_contain_text("stamped after it arrived")
+    page.close()
 
 
 def test_hindsight_shows_a_later_version_of_an_event_already_known(page):

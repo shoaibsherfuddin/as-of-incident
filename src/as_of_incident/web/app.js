@@ -90,18 +90,22 @@ async function step(direction) {
   }
 }
 
-/** Split conclusions by how the moment compares with what is known now. */
+/**
+ * Split conclusions by how the moment compares with what is known now. Hindsight goes by event
+ * time, so it can lack something that was never withdrawn: a row from a fast clock is in its future.
+ */
 function groups() {
   const known = state.data.as_of.conclusions;
   if (!state.data.hindsight) return [{ id: "known", title: "", items: known }];
   const later = state.data.hindsight.conclusions;
   const has = (list, c) => list.some((x) => x.id === c.id);
+  const lasted = (c) => state.data.final.includes(c.id);
   return [
     { id: "not-yet", title: "Not known yet",
       items: later.filter((c) => !has(known, c)) },
-    { id: "known", title: "Known, and still holds", items: known.filter((c) => has(later, c)) },
+    { id: "known", title: "Known, and still holds", items: known.filter(lasted) },
     { id: "not-lasting", title: "Believed, but later withdrawn",
-      items: known.filter((c) => !has(later, c)) },
+      items: known.filter((c) => !lasted(c)) },
   ];
 }
 
@@ -193,11 +197,15 @@ function renderConclusions(shown, time) {
 
 function conclusion(c) {
   const since = c.known_since ? `Known from ${when(c.known_since)}` : "Never known in this case";
+  const events = [...state.data.as_of.events, ...(state.data.hindsight?.events ?? [])];
+  const suspect = events.some((e) => e.clock_suspect
+    && e.versions.some((v) => v.delivery_ids.some((d) => c.support.includes(d))));
   const button = el("button", { type: "button", className: "conclusion" },
     el("span", { className: "statement", textContent: c.statement }),
     el("span", { className: "meta" },
       c.status === "contested" ? el("strong", { textContent: "Contested. " }) : "",
-      `${since}. Rests on ${c.support.length} ${c.support.length === 1 ? "row" : "rows"}`));
+      `${since}. Rests on ${c.support.length} ${c.support.length === 1 ? "row" : "rows"}`,
+      suspect ? ", including one stamped after it arrived, so its source clock is suspect" : ""));
   button.setAttribute("aria-pressed", String(c.id === state.selected));
   button.setAttribute("data-id", c.id);
   button.addEventListener("click", () => {

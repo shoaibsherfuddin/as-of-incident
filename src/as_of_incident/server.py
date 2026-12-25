@@ -58,9 +58,12 @@ def _view(case: Case, query: Query) -> Any:
 
 
 def _compare(case: Case, query: Query) -> Any:
+    """`final` lists what was held when the window closed, so a page can tell what was withdrawn."""
+    final = case.snapshot(case.settings.window_end)
     return {
         "as_of": _view(case, query),
         "hindsight": case.hindsight(_required(query, "at")).to_json(),
+        "final": [c.to_json()["id"] for c in final.conclusions],
     }
 
 

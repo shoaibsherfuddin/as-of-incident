@@ -48,8 +48,8 @@ The as-of replay matched the reference in all 72,000 minutes checked. That is wh
 
 - **Suspicion that later dissolves.** Theo's sign-in from Portugal looks foreign from 09:06. At 09:17 a delayed batch shows Portugal is routine, and the conclusion is withdrawn. The handoff lists it as withdrawn instead of dropping it silently.
 - **Records that contradict each other.** One delivery says Jonah's sign-in failed, a later one says it succeeded. Both are kept, and anything that depends on the answer is marked *contested*.
-- **Identities that are only linked later.** A Windows username and a mail account count as one person only once a record connecting them has arrived. A username used by two accounts is ambiguous and joins neither.
-- **Bad clocks and zones.** Every time needs a UTC offset; rows without one are set aside, not guessed. A row stamped later than it arrived is shown and flagged.
+- **Identities that are only linked later.** A Windows username and a mail account count as one person only once a record connecting them has arrived. A username used by two accounts is ambiguous and joins neither. If two deliveries of the *same* logon name different accounts, each is tried, and what depends on it is contested.
+- **Bad clocks and zones.** Every time needs a UTC offset; rows without one are set aside, not guessed. A row stamped later than it arrived is shown and flagged, and the page says so on every conclusion that rests on it.
 - **Duplicates.** The same event delivered twice, even written in another time zone, is one event that counts from its first arrival.
 
 Selecting a conclusion highlights the rows it rests on:
@@ -74,7 +74,7 @@ flowchart LR
 
 The rules never receive the full log or the current time. They get a list of events that has already been cut at T, so a new rule cannot peek ahead by mistake. The strongest test in the suite states this directly: for random logs, the view at T must be identical after every later row is physically deleted from the input.
 
-Two more properties are checked on random input. The rows cited by a conclusion must reproduce it on their own, and input order must not matter. "Contested" is checked against a brute-force run through every combination of conflicting versions.
+Two more properties are checked on random input. The rows cited by a conclusion must reproduce it on their own, and input order must not matter. "Contested" is checked against a brute-force run through every combination of conflicting versions, both for sign-ins and for who a username belongs to.
 
 **Main tradeoff:** views are recomputed from the visible rows instead of being updated incrementally. Incremental updates would be faster, but withdrawing a conclusion correctly is where that approach tends to go wrong. Recomputing only the people touched by each arrival opens a 2,000-row case in 0.29 s.
 
