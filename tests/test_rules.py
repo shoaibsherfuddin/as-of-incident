@@ -154,6 +154,20 @@ def test_contradicting_versions_make_the_conclusion_contested_and_cite_both():
     assert event.conflicting_fields == ("data.result",)
 
 
+def test_a_signin_redelivered_with_another_account_is_contested():
+    """It was unfamiliar for whichever of the two it was, but nobody knows who that is."""
+    theo = "theo@northpier.example"
+    c = case(
+        signin("si-0", "08:35", "08:36", delivery="h1"),
+        signin("si-t", "08:40", "08:41", account=theo, delivery="h2"),
+        signin("si-1", "09:02", "09:03", country="BR", delivery="v1"),
+        signin("si-1", "09:02", "09:15", country="BR", account=theo, delivery="v2"),
+    )
+    assert one(c.snapshot(at("09:14")), "unfamiliar_signin").status == "supported"
+    got = one(c.snapshot(at("09:15")), "unfamiliar_signin")
+    assert got.status == "contested" and {"v1", "v2", "h1", "h2"} <= set(got.support)
+
+
 def test_conflict_that_does_not_touch_the_rule_leaves_it_supported():
     c = case(
         signin("si-0", "08:35", "08:36"),

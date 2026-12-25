@@ -304,7 +304,10 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
         if not truth.ever:
             continue
         unfamiliar.append((t, per_version))
-        v = next(t.versions[i] for i, x in per_version.items() if x.ever)
+        hits = [t.versions[i] for i, x in per_version.items() if x.ever]
+        v = hits[0]
+        if any(x.data["account"] != v.data["account"] for x in hits):
+            truth = Truth(False, True)  # Somebody's sign-in was unfamiliar, but not surely theirs.
         add("unfamiliar_signin", [t], truth, v.data["account"],
             f"{v.data['account']} signed in from {v.data['country']}, "
             "a country absent from their earlier sign-ins", signins.rows(t))  # fmt: skip
