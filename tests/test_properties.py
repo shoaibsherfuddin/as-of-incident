@@ -2,12 +2,15 @@
 
 import json
 import random
+from dataclasses import replace
 
 from helpers import SETTINGS, lines
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from as_of_incident.records import collapse, parse_line
 from as_of_incident.replay import Case
+from as_of_incident.rules import conclude
 
 BASE = 1_773_147_600_000  # 2026-03-10T08:00:00-05:00
 PEOPLE = ["mara", "theo"]
@@ -27,6 +30,12 @@ def record(draw):
         st.sampled_from(
             [
                 ("endpoint", "logon", {"username": user, "upn": upn}),
+                ("endpoint", "logon", {"username": "NP\\kiosk", "upn": upn}),
+                (
+                    "endpoint",
+                    "web_form_submit",
+                    {"username": "NP\\kiosk", "host": "n0rthpier.example"},
+                ),
                 ("endpoint", "web_form_submit", {"username": user, "host": "n0rthpier.example"}),
                 ("signin", "signin", {"account": upn, "country": "US", "result": "success"}),
                 ("signin", "signin", {"account": upn, "country": "NL", "result": "success"}),
@@ -83,6 +92,17 @@ def test_cited_rows_alone_reproduce_each_conclusion(rows, minute):
         again = Case.from_lines(lines(cited), SETTINGS).snapshot(when)
         match = [x for x in again.conclusions if (x.rule, x.events) == (c.rule, c.events)]
         assert match and match[0].status == c.status, (c, again.conclusions)
+
+
+@settings(max_examples=300, deadline=None)
+@given(log(), st.integers(0, 100))
+def test_evaluating_people_separately_equals_evaluating_everything_at_once(rows, minute):
+    when = Case.instant(iso(minute))
+    parsed = [parse_line(line, 0) for line in lines(rows)]
+    arrived = [r for r in parsed if r.available_at <= when]
+    together = conclude(collapse(arrived), SETTINGS)
+    separate = Case.from_lines(lines(rows), SETTINGS).snapshot(when).conclusions
+    assert [replace(c, known_since=None) for c in separate] == together
 
 
 @settings(max_examples=100, deadline=None)

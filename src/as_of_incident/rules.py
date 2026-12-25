@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-from .records import Event, Version, iso, parse_instant
+from .records import Delivery, Event, Version, iso, parse_instant
 from .settings import CaseSettings
 
 WINDOW_MS = 60 * 60 * 1000
@@ -42,6 +42,11 @@ class Conclusion:
     def key(self) -> tuple[str, tuple[str, ...]]:
         return (self.rule, self.events)
 
+    @property
+    def meaning(self) -> tuple[str, str, str]:
+        """What a reader is told. More evidence for the same claim is not a change."""
+        return (self.status, self.person, self.statement)
+
     def to_json(self) -> dict[str, Any]:
         return {
             "id": "|".join((self.rule, *self.events)),
@@ -53,6 +58,10 @@ class Conclusion:
             "support": list(self.support),
             "known_since": None if self.known_since is None else iso(self.known_since),
         }
+
+
+def listing_order(c: Conclusion) -> tuple[int, tuple[str, ...]]:
+    return (RULES.index(c.rule), c.events)
 
 
 class Truth(NamedTuple):
@@ -121,6 +130,37 @@ def _stated_link(v: Version) -> tuple[str, str] | None:
     if v.kind == "delivered" and isinstance(v.data.get("mailbox"), str):
         return v.data["recipient"], v.data["mailbox"]
     return None
+
+
+# Every field a rule uses to connect one row to another. A new rule that joins on anything else must
+# add it here, or `related` will separate rows that belong together.
+_JOINS = ("username", "upn", "account", "recipient", "mailbox")
+
+
+def related(deliveries: Iterable[Delivery]) -> list[list[Delivery]]:
+    """Split rows into groups that share no person and no event, keeping their order.
+
+    No rule can combine rows from two groups, so each group can be evaluated on its own.
+    """
+    parent: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+    def root(name: tuple[str, ...]) -> tuple[str, ...]:
+        parent.setdefault(name, name)
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    rows = list(deliveries)
+    for d in rows:
+        event = ("event", d.source, d.event_id)
+        for field in _JOINS:
+            if isinstance(d.data.get(field), str):
+                parent[root(("person", d.data[field]))] = root(event)
+    groups: dict[tuple[str, ...], list[Delivery]] = {}
+    for d in rows:
+        groups.setdefault(root(("event", d.source, d.event_id)), []).append(d)
+    return list(groups.values())
 
 
 def _rows(*events: Event) -> set[str]:
@@ -265,7 +305,7 @@ def conclude(events: Sequence[Event], settings: CaseSettings) -> list[Conclusion
                     f"{tv.data['account']} had mail forwarding to {fv.data['forward_to']} set up "
                     "after an unfamiliar sign-in", _rows(f) | signins.rows(t))  # fmt: skip
 
-    return sorted(found, key=lambda c: (RULES.index(c.rule), c.events))
+    return sorted(found, key=listing_order)
 
 
 def _is_external(address: str, settings: CaseSettings) -> bool:

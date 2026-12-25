@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .cases import RECORDS, SETTINGS, bundled_case, clock, load_case, parse_when, short, stamp
+from .experiment import run as run_experiment
+from .experiment import to_markdown as to_table
 from .generate import SETTINGS as DEMO_SETTINGS
 from .generate import demo_rows, to_jsonl
 from .handoff import to_json, to_markdown
@@ -45,6 +47,9 @@ def _parser() -> argparse.ArgumentParser:
     serve = command("serve", "Open the interactive timeline on localhost")
     serve.add_argument("--port", type=int, default=8914)
     serve.add_argument("--no-browser", action="store_true")
+    experiment = command("experiment", "Compare with an event-time-only replay", case=False)
+    experiment.add_argument("--cases", type=int, default=100, help="random cases per delay")
+    experiment.add_argument("--workers", type=int, default=4)
     generate = command("generate", "Write the fictional case to a folder", case=False)
     generate.add_argument("folder", type=Path)
     generate.add_argument("--seed", type=int, default=914)
@@ -66,6 +71,10 @@ def _run(args: argparse.Namespace) -> int:
         (args.folder / RECORDS).write_text(to_jsonl(demo_rows(args.seed)), encoding="utf-8")
         DEMO_SETTINGS.save(args.folder / SETTINGS)
         print(f"wrote {args.folder / RECORDS}")
+        return 0
+
+    if args.command == "experiment":
+        print(to_table(run_experiment(args.cases, args.workers)), end="")
         return 0
 
     case = load_case(args.case) if args.case else bundled_case()

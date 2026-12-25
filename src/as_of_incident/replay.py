@@ -21,7 +21,7 @@ from .records import (
     parse_instant,
     parse_line,
 )
-from .rules import Conclusion, conclude
+from .rules import Conclusion, conclude, listing_order, related
 from .settings import CaseSettings
 
 Key = tuple[str, tuple[str, ...]]
@@ -55,10 +55,6 @@ class Diff:
     withdrawn: list[Conclusion]
     changed: list[tuple[Conclusion, Conclusion]]
 
-    @property
-    def conclusions_moved(self) -> bool:
-        return bool(self.added or self.withdrawn or self.changed)
-
     def to_json(self) -> dict[str, Any]:
         return {
             "from": iso(self.start),
@@ -69,6 +65,14 @@ class Diff:
             "withdrawn": [c.to_json() for c in self.withdrawn],
             "changed": [{"before": a.to_json(), "after": b.to_json()} for a, b in self.changed],
         }
+
+
+@dataclass(frozen=True)
+class History:
+    """The conclusions held at one moment, and every arrival that led there by moving one."""
+
+    conclusions: tuple[Conclusion, ...]
+    moves: tuple[int, ...]
 
 
 class CaseLog:
@@ -113,7 +117,8 @@ class Case:
         self.log = log
         self.settings = settings
         self.unplaceable = tuple(unplaceable)
-        self._concluded: dict[int, tuple[list[Event], list[Conclusion]]] = {}
+        self._histories: dict[int, History] = {}
+        self._concluded: dict[tuple[str, ...], list[Conclusion]] = {}
 
     @classmethod
     def from_lines(cls, lines: Iterable[str], settings: CaseSettings) -> Case:
@@ -136,14 +141,13 @@ class Case:
     def snapshot(self, at: str | int) -> Snapshot:
         """What could have been known at `at`."""
         when = self.instant(at)
-        events, conclusions = self._evaluate(when)
-        since = self._known_since(when, {c.key for c in conclusions})
+        rows = self.log.visible_at(when)
         return Snapshot(
             when,
             "as_of",
-            events,
-            [replace(c, known_since=since[c.key]) for c in conclusions],
-            [r for r in self.log.visible_at(when) if isinstance(r, Quarantined)],
+            collapse(r for r in rows if isinstance(r, Delivery)),
+            list(self._history(when).conclusions),
+            [r for r in rows if isinstance(r, Quarantined)],
         )
 
     def hindsight(self, at: str | int) -> Snapshot:
@@ -155,8 +159,7 @@ class Case:
         rows = self.log.everything()
         events = collapse(r for r in rows if isinstance(r, Delivery) and r.event_time <= when)
         conclusions = conclude(events, self.settings)
-        last = self.log.change_points[-1] if self.log.change_points else when
-        since = self._known_since(last, {c.key for c in conclusions})
+        since = {c.key: c.known_since for c in self._history(self._last_arrival).conclusions}
         return Snapshot(
             when,
             "hindsight",
@@ -179,58 +182,73 @@ class Case:
             [e for e in b.events if e.key in old_events and e != old_events[e.key]],
             [c for k, c in new.items() if k not in old],
             [c for k, c in old.items() if k not in new],
-            [
-                (x, y)
-                for x, y in shared
-                if (x.status, x.person, x.statement) != (y.status, y.person, y.statement)
-            ],
+            [(x, y) for x, y in shared if x.meaning != y.meaning],
         )
 
     def changes(self, start: str | int, end: str | int) -> list[Diff]:
         """Each arrival in (start, end] that added, withdrew or altered a conclusion."""
         first, last = self.instant(start), self.instant(end)
-        points = [p for p in self.log.change_points if first < p <= last]
-        diffs = (self.diff(p - 1, p) for p in points)
-        return [d for d in diffs if d.conclusions_moved]
+        return [self.diff(p - 1, p) for p in self._history(last).moves if first < p]
 
     def neighbour_change(self, at: str | int, direction: str) -> Diff | None:
         """The closest conclusion change strictly before or after `at`, within the case window."""
         when = self.instant(at)
-        first, last = (
-            self.instant(self.settings.window_start),
-            self.instant(self.settings.window_end),
-        )
-        points = [p for p in self.log.change_points if first < p <= last]
+        first = self.instant(self.settings.window_start)
+        last = self.instant(self.settings.window_end)
         if direction == "next":
-            candidates = [p for p in points if p > when]
+            points = [p for p in self._history(last).moves if p > max(when, first)][:1]
         elif direction == "previous":
-            candidates = [p for p in reversed(points) if p < when]
+            points = [p for p in self._history(min(when - 1, last)).moves if p > first][-1:]
         else:
             raise ValueError("direction must be next or previous")
-        diffs = (self.diff(p - 1, p) for p in candidates)
-        return next((d for d in diffs if d.conclusions_moved), None)
+        return self.diff(points[0] - 1, points[0]) if points else None
 
-    def _evaluate(self, when: int) -> tuple[list[Event], list[Conclusion]]:
-        """Conclusions only move when a row arrives, so results are cached per arrival."""
-        points = self.log.change_points
-        i = bisect_right(points, when)
+    @property
+    def _last_arrival(self) -> int:
+        return self.log.change_points[-1] if self.log.change_points else 0
+
+    def _history(self, when: int) -> History:
+        """Replay every arrival up to `when`, using only rows visible at `when`.
+
+        An arrival can only affect the people and events it is connected to, so each connected
+        group is replayed separately instead of evaluating the whole case at every arrival.
+        """
+        i = bisect_right(self.log.change_points, when)
         if i == 0:
-            return [], []
-        point = points[i - 1]
-        if point not in self._concluded:
-            events = collapse(r for r in self.log.visible_at(point) if isinstance(r, Delivery))
-            self._concluded[point] = (events, conclude(events, self.settings))
-        return self._concluded[point]
+            return History((), ())
+        point = self.log.change_points[i - 1]
+        if point not in self._histories:
+            held: list[Conclusion] = []
+            moves: set[int] = set()
+            visible = self.log.visible_at(point)
+            for group in related(r for r in visible if isinstance(r, Delivery)):
+                now: dict[Key, Conclusion] = {}
+                for arrival, count in _arrivals(group):
+                    before = now
+                    now = {
+                        c.key: replace(
+                            c, known_since=before[c.key].known_since if c.key in before else arrival
+                        )
+                        for c in self._conclude(group[:count])
+                    }
+                    if {k: c.meaning for k, c in now.items()} != {
+                        k: c.meaning for k, c in before.items()
+                    }:
+                        moves.add(arrival)
+                held += now.values()
+            self._histories[point] = History(
+                tuple(sorted(held, key=listing_order)), tuple(sorted(moves))
+            )
+        return self._histories[point]
 
-    def _known_since(self, when: int, wanted: set[Key]) -> dict[Key, int]:
-        """Walk back through arrivals to where each conclusion's current unbroken run began."""
-        since: dict[Key, int] = {}
-        open_keys = set(wanted)
-        for point in reversed(self.log.change_points[: bisect_right(self.log.change_points, when)]):
-            if not open_keys:
-                break
-            present = {c.key for c in self._evaluate(point)[1]}
-            open_keys &= present
-            for key in open_keys:
-                since[key] = point
-        return since
+    def _conclude(self, rows: Sequence[Delivery]) -> list[Conclusion]:
+        """Evaluate one group. Results are reused as the viewer moves between nearby times."""
+        key = tuple(r.delivery_id for r in rows)
+        if key not in self._concluded:
+            self._concluded[key] = conclude(collapse(rows), self.settings)
+        return self._concluded[key]
+
+
+def _arrivals(rows: Sequence[Delivery]) -> list[tuple[int, int]]:
+    """Each distinct arrival time with the number of rows that had arrived by then."""
+    return list({r.available_at: n for n, r in enumerate(rows, start=1)}.items())
